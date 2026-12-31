@@ -8,18 +8,27 @@ from flax.core import FrozenDict
 from os.path import abspath
 from time import time
 from ase.io import read
-from .utils import shift, get_relative_coord, get_neighbor_list, get_max_nbrs, neighborlist_is_efficient, sr
+from .utils import packed_pairs, shift, get_relative_coord, get_max_nbrs, neighborlist_is_efficient, sr
 
 
 @partial(jax.jit, static_argnums=(2,3,4,5))
 def _get_stats_batch(coord, box, type_idx, type_count, rcut, lattice_args):
     def one_frame(coord, box):
-        nbrs_nm = get_neighbor_list(coord, box, type_idx, type_count, rcut,
-                                    lattice_args['max_nbrs']) \
-                   if lattice_args['use_neighborlist'] else None
-        coord = coord[np.argsort(type_idx, kind='stable')]
-        r_nm = get_relative_coord(coord, box, type_count, lattice_args, nbrs_nm, K=1)[1]
-        sr_nM = [sr(jnp.concatenate(r, axis=-1), rcut) for r in r_nm]
+        if len(lattice_args['lattice_cand']) == 1:
+            capacities = lattice_args['max_nbrs'] if lattice_args['use_neighborlist'] else None
+            sorted_coord = coord[np.argsort(type_idx, kind='stable')]
+            _, radius = packed_pairs(sorted_coord, box, type_count, rcut, capacities)
+            widths = type_count if capacities is None else capacities
+            # Restore the original reduction order without padded slots.
+            keep = np.arange(max(widths)) < np.asarray(widths)[:, None]
+            radial = sr(radius.transpose(0, 2, 1, 3)[:, :, keep], rcut)
+            sr_nM = [radial[i, :size] for i, size in enumerate(type_count)]
+        else:
+            # Compute all retained images once in stable type order, then split just the center axis.
+            sorted_coord = coord[np.argsort(type_idx, kind="stable")]
+            _, distances = get_relative_coord(sorted_coord, box, (len(coord),), lattice_args, None, K=1)
+            radial = sr(distances[0][0], rcut)
+            sr_nM = jnp.split(radial, np.cumsum(type_count)[:-1], axis=0)
         sr_sum = jnp.array([s.sum() for s in sr_nM])
         sr_sum2 = jnp.array([(s**2).sum() for s in sr_nM])
         sr_count = jnp.array([(s > 1e-15).sum() for s in sr_nM])
@@ -67,7 +76,7 @@ def Dataset(paths, labels, params=None, chemical_types=None):
     DatasetLeaf, DatasetGroup, ExtXYZDataset, or DPDataset
         - DatasetLeaf: For single composition groups.
         - DatasetGroup: For composite datasets with multiple subsets.
-        - ExtXYZDataset: For extxyz files, groups frames by composition into DatasetLeaf subsets.
+        - ExtXYZDataset: For extxyz files, groups frames by ordered species into DatasetLeaf subsets.
         - DPDataset: For a DP format directory.
 
     Constraints:
@@ -188,7 +197,7 @@ class DatasetLeaf:
             type_idx, type_count = tuple(self.type_idx), tuple(self.type_count)
             tic = time()
             max_nbrs = get_max_nbrs(self.data['coord'], self.data['box'], type_idx,
-                                  type_count, rcut)
+                                  type_count, rcut, self.lattice_args["ortho"])
             max_nbrs = tuple(map(int, np.array(max_nbrs)))
             print('# Neighborlist max neighbors per type:', max_nbrs,
                   'Time: %.2f s' % (time() - tic))
@@ -197,7 +206,8 @@ class DatasetLeaf:
         else:
             max_nbrs = None
         self.lattice_args.update({'use_neighborlist': use_neighborlist,
-                                  'max_nbrs': max_nbrs})
+                                  'max_nbrs': max_nbrs,
+                                  'verified_capacity': bool(use_neighborlist)})
 
     def fit_energy(self, energy_mean=None, valid_types=None):
         '''Fit per-type biases to energy means in get_leaves() order.'''
@@ -339,6 +349,8 @@ class ExtXYZDataset(DatasetGroup):
             if not isinstance(atoms_list, list):
                 atoms_list = [atoms_list]
             for atoms in atoms_list:
+                if not np.all(atoms.pbc) or atoms.cell.rank != 3 or not np.isfinite(atoms.cell.volume) or atoms.cell.volume <= 0:
+                    raise ValueError("ExtXYZ requires three periodic axes and a nonsingular cell.")
                 zs = np.asarray(atoms.get_atomic_numbers(), dtype=int)
                 all_zs.update(zs.tolist())
                 entry = {'_zs': zs, '_source_index': len(raw_frames)}
@@ -379,8 +391,8 @@ class ExtXYZDataset(DatasetGroup):
         for entry in raw_frames:
             zs = entry.pop('_zs')
             types = np.array([z_to_idx[int(z)] for z in zs], dtype=int)
-            tc = tuple(int((np.sort(types) == i).sum()) for i in range(ntypes))
-            grp = groups.setdefault(tc, {'type': types, 'frames': []})
+            # Coordinates, forces and selected atomic labels stay in input order.
+            grp = groups.setdefault(tuple(types), {'type': types, 'frames': []})
             grp['frames'].append(entry)
 
         subsets = []
@@ -391,7 +403,7 @@ class ExtXYZDataset(DatasetGroup):
             subsets.append(DatasetLeaf(labels, params or {}, grp['type'], data))
 
         super().__init__(subsets, chemical_types=chemical_types)
-        print('# Dataset loaded (extxyz): %d frames in %d composition group(s). Path:'
+        print('# Dataset loaded (extxyz): %d frames in %d species-order group(s). Path:'
               % (len(raw_frames), len(subsets)),
               ''.join(['\n# \t\'%s\'' % abspath(p) for p in paths]))
 
